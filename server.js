@@ -63,8 +63,12 @@ function requireAuth(req, res, next) {
 }
 
 function requireAdmin(req, res, next) {
+  // No default credentials: admin routes stay closed until both are set
+  if (!process.env.APP_USER || !process.env.APP_PASSWORD) {
+    return res.status(503).json({ error: 'Admin access is not configured.' });
+  }
   const users = {};
-  users[process.env.APP_USER || 'admin'] = process.env.APP_PASSWORD || 'secret';
+  users[process.env.APP_USER] = process.env.APP_PASSWORD;
   const auth = basicAuth({ users, challenge: true, realm: 'Habla Diario Admin' });
   auth(req, res, next);
 }
@@ -261,7 +265,7 @@ app.post('/api/auth/verify-code', async (req, res) => {
     const row = await new Promise((resolve, reject) => {
       db.get(
         `SELECT * FROM verification_codes
-         WHERE email = ? AND code = ? AND used = 0 AND expires_at > datetime('now')
+         WHERE email = ? AND code = ? AND used = 0 AND datetime(expires_at) > datetime('now')
          ORDER BY created_at DESC LIMIT 1`,
         [email.toLowerCase(), code],
         (err, row) => {
@@ -371,7 +375,7 @@ app.post('/api/auth/login', async (req, res) => {
 
   try {
     const user = await new Promise((resolve, reject) => {
-      db.get('SELECT id, email, username, password_hash, is_admin, is_paid FROM users WHERE email = ?', [email.toLowerCase()], (err, row) => {
+      db.get('SELECT id, email, username, password_hash, is_admin, is_paid, email_verified FROM users WHERE email = ?', [email.toLowerCase()], (err, row) => {
         if (err) reject(err);
         else resolve(row);
       });
@@ -381,18 +385,18 @@ app.post('/api/auth/login', async (req, res) => {
       return res.status(401).json({ error: 'Invalid email or password.' });
     }
 
-    // Check if email is verified
+    const match = user.password_hash ? await bcrypt.compare(password, user.password_hash) : false;
+    if (!match) {
+      return res.status(401).json({ error: 'Invalid email or password.' });
+    }
+
+    // Check if email is verified (only after the password matches, so this doesn't reveal account status)
     if (!user.email_verified) {
       return res.status(403).json({
         error: 'Please verify your email first.',
         needsVerification: true,
         email: user.email
       });
-    }
-
-    const match = await bcrypt.compare(password, user.password_hash);
-    if (!match) {
-      return res.status(401).json({ error: 'Invalid email or password.' });
     }
 
     req.session.userId = user.id;
@@ -492,18 +496,53 @@ app.get('/api/auth/me', (req, res) => {
   });
 });
 
-// ---- PASSWORD RESET (no email service — shows link on screen) ---- //
+// ---- PASSWORD RESET (link is emailed, never returned to the browser) ---- //
 const crypto = require('crypto');
+
+// Helper: send password reset email. Errors are logged, not thrown, so the
+// response is the same whether or not the email exists.
+async function sendResetEmail(email, resetLink) {
+  const resend = getResend();
+  if (!resend) {
+    if (process.env.NODE_ENV !== 'production') {
+      console.log(`\n🔑 NO RESEND KEY — password reset link: ${resetLink}\n`);
+    } else {
+      console.error('RESEND_API_KEY is not set; password reset email not sent.');
+    }
+    return;
+  }
+  try {
+    await resend.emails.send({
+      from: 'Habla Diario <verify@habladiario.app>',
+      to: email,
+      subject: 'Reset your Habla Diario password',
+      html: `
+        <div style="font-family:sans-serif;max-width:480px;margin:0 auto;padding:24px;">
+          <h2 style="color:#58CC02;">Habla Diario</h2>
+          <p style="font-size:16px;color:#333;">Click the link below to reset your password:</p>
+          <p style="text-align:center;margin:24px 0;">
+            <a href="${resetLink}" style="background:#58CC02;color:#fff;padding:12px 24px;border-radius:12px;text-decoration:none;font-weight:bold;">Reset password</a>
+          </p>
+          <p style="font-size:14px;color:#888;">This link expires in 1 hour.</p>
+          <p style="font-size:14px;color:#888;">If you didn't ask to reset your password, you can ignore this email.</p>
+        </div>
+      `
+    });
+  } catch (err) {
+    console.error('Failed to send reset email:', err.message);
+  }
+}
 
 // Forgot password: generates a reset token for the given email
 app.post('/api/auth/forgot-password', (req, res) => {
   const { email } = req.body;
   if (!email) return res.status(400).json({ error: 'Email is required.' });
 
-  // Always return success to prevent email enumeration
-  db.get('SELECT id FROM users WHERE email = ?', [email.toLowerCase()], (err, user) => {
+  // Always return the same response to prevent email enumeration
+  const genericResponse = { success: true, message: 'If an account exists for that email, we sent a password reset link. It expires in 1 hour.' };
+  db.get('SELECT id, email FROM users WHERE email = ?', [email.toLowerCase()], (err, user) => {
     if (err || !user) {
-      return res.json({ success: true, message: 'If that email exists, a reset link has been generated.' });
+      return res.json(genericResponse);
     }
 
     const token = crypto.randomBytes(32).toString('hex');
@@ -514,18 +553,14 @@ app.post('/api/auth/forgot-password', (req, res) => {
       function(insertErr) {
         if (insertErr) {
           console.error('Token insert error:', insertErr);
-          return res.json({ success: true, message: 'If that email exists, a reset link has been generated.' });
+          return res.json(genericResponse);
         }
 
-        // For MVP: return the reset link directly (no email service yet)
-        const resetLink = `${req.protocol}://${req.get('host')}/reset-password?token=${token}`;
-        console.log('🔑 Reset link for', email, ':', resetLink);
+        // Build the link from the configured origin, not the Host header (which a caller controls)
+        const resetLink = `${allowedOrigins[0]}/?token=${token}`;
+        sendResetEmail(user.email, resetLink); // not awaited, so response timing doesn't reveal the account
 
-        res.json({
-          success: true,
-          token: token, // Return token so the client can show the reset form
-          message: 'Reset link generated. Click below to reset your password.'
-        });
+        res.json(genericResponse);
       }
     );
   });
@@ -538,7 +573,7 @@ app.get('/api/auth/verify-reset-token', (req, res) => {
 
   db.get(
     `SELECT user_id FROM reset_tokens
-     WHERE token = ? AND used = 0 AND expires_at > datetime('now')`,
+     WHERE token = ? AND used = 0 AND datetime(expires_at) > datetime('now')`,
     [token],
     (err, row) => {
       if (err || !row) return res.json({ valid: false });
@@ -557,7 +592,7 @@ app.post('/api/auth/reset-password', async (req, res) => {
     const row = await new Promise((resolve, reject) => {
       db.get(
         `SELECT user_id FROM reset_tokens
-         WHERE token = ? AND used = 0 AND expires_at > datetime('now')`,
+         WHERE token = ? AND used = 0 AND datetime(expires_at) > datetime('now')`,
         [token],
         (err, row) => {
           if (err) reject(err);
