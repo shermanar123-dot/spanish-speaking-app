@@ -48,6 +48,8 @@ node server.js
 | `GEMINI_API_KEY` | Yes | Google Gemini API key |
 | `SESSION_SECRET` | Yes | Random string for session encryption |
 | `PORT` | No | Server port (default: 3000) |
-| `FRONTEND_URL` | No | Comma-separated CORS origins |
+| `FRONTEND_URL` | No | Comma-separated CORS origins. The first one is used as the base of password reset links, so set it to the public URL in production |
+| `RESEND_API_KEY` | Yes in production | Sends verification codes and password reset emails. Without it, links and codes are only printed to the console in development |
+| `APP_USER` / `APP_PASSWORD` | No | Basic-auth login for `/api/admin/users`. Admin routes return 503 until both are set |
 | `FREE_USER_LIMIT` | No | Max free users (default: 20) |
 | `NODE_ENV` | No | `development` or `production` |

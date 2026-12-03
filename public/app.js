@@ -184,6 +184,8 @@ async function resendCode() {
   } catch (e) {
     errEl.textContent = e.message;
   }
+}
+
 async function login() {
   const email = document.getElementById('login-email').value.trim();
   const password = document.getElementById('login-password').value;
@@ -1207,16 +1209,10 @@ async function sendResetLink() {
       body: JSON.stringify({ email })
     });
 
-    if (data.success && data.token) {
-      // Show the reset link to the user
-      const resetLink = window.location.origin + '/?token=' + data.token;
+    if (data.success) {
+      // The reset link is emailed; just confirm the request
       successEl.style.display = 'block';
-      successEl.innerHTML = data.message + '<br><br>' +
-        '<div class="reset-link-box">' +
-        '<input type="text" readonly value="' + resetLink + '" class="reset-link-input" onclick="this.select()">' +
-        '<button class="gen-btn" style="margin-top:8px;padding:6px 16px;font-size:13px;" onclick="navigator.clipboard.writeText(\'' + resetLink + '\');this.textContent=\'Copied!\'">Copy Link</button>' +
-        '</div>' +
-        '<p style="font-size:12px;color:var(--text-muted);margin-top:8px;">This link expires in 1 hour.</p>';
+      successEl.textContent = data.message;
       btn.textContent = 'Send Reset Link';
       btn.disabled = false;
     } else {
